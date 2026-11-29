@@ -8,6 +8,7 @@ plugins:
 header_pages:
   - topics/concurrency/index.md
   - topics/tca/index.md
+  - topics/swiftdata/index.md
 
 defaults:
   - scope:

@@ -8,3 +8,4 @@ This is where I keep my Swift notes, examples, and exercises. Browse the topics 
 
 1. [Swift concurrency](topics/concurrency/index.md) — isolation, actors, and what can go wrong when tasks share mutable state.
 2. [TCA: The Composable Architecture](topics/tca/index.md) — feature state, effects, composition, navigation, and testing.
+3. [SwiftData](topics/swiftdata/index.md) — persistence, query limits, migrations, and when to choose another store.

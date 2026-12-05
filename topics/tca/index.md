@@ -20,9 +20,13 @@ TCA uses **unidirectional data flow**: view → action → reducer → updated s
 10. [Observation and Identity](observation-and-identity.md) — property-read dependencies, conditional observation, and child-state replacement.
 11. [Observing Collections](observing-collections.md) — distinguish collection structure from individual row contents.
 
+## Experimental design
+
+- [Designing a Store for Isolation](store-isolation.md) — explore non-`Sendable` ownership and asynchronous work in a toy store, separate from the released APIs below.
+
 ## Version context
 
-**The code here targets TCA 1.26.2.** Older TCA 1.0 examples use different spelling for some APIs, so don't paste these snippets unchanged into a project pinned to 1.0.0.
+**The reading-order examples target TCA 1.26.2.** The experimental store design above has its own version context and doesn't use released TCA APIs. Older TCA 1.0 examples use different spelling for some APIs, so don't paste these snippets unchanged into a project pinned to 1.0.0.
 
 | Older examples may use | These notes use |
 |---|---|

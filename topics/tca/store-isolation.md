@@ -79,17 +79,183 @@ If sending the closure transfers access to that store, continued access through 
 
 See [Sending Closures](../concurrency/sending-closures.md) for why captures matter.
 
-## Async doesn't automatically mean background work
+## MainActor: valid but restrictive
 
-An asynchronous operation can suspend without requiring its entire implementation to run in a different isolation domain.
+Annotating the entire store with `@MainActor` gives its mutable state a shared isolation boundary. Global-actor-isolated types are implicitly `Sendable`: references can cross boundaries because access to isolated members remains controlled.
 
-`nonisolated(nonsending)` allows an async function to run in the caller's isolation rather than forcing a hop away. That can be useful when an operation needs to preserve access to non-`Sendable` state.
+That doesn't make their members freely accessible from everywhere. A caller outside the main actor must hop to it to access isolated state.
 
-But annotating a data-loading function this way doesn't automatically make an enclosing `Task` safe. The closure passed to the task must also have the right isolation relationship to the store.
+This is a good fit when main-actor ownership is genuinely part of the type's contract. For a reusable store, the constraint spreads:
 
-Likewise, creating a `Task` doesn't promise that its body runs before the caller's next statement. Avoid assuming an immediately launched decrement has already happened when synchronous action handling returns.
+- Synchronous feature logic accessing the store must run on the main actor.
+- Callers on other actors need a hop to interact with it.
+- Tests and non-UI clients inherit that requirement.
+- Effect operations still need an explicit isolation policy; annotating the store doesn't automatically isolate every closure to the main actor.
+
+**`@MainActor` is not inherently wrong.** The mistake is treating it as a sendability fix without accepting the ownership policy it imposes.
+
+## Preserve caller isolation for async operations
+
+An asynchronous operation can suspend without needing to leave its caller's isolation. A candidate helper can express that intent with a closure type:
+
+```swift
+func addTask(
+    operation: nonisolated(nonsending) @escaping () async throws -> Void
+)
+```
+
+This is a signature sketch, not a complete implementation.
+
+`nonisolated(nonsending)` governs how the async operation runs relative to its caller. It doesn't make the closure `Sendable`, transfer its captures, or prove that a separately created task owns the store's isolation.
+
+There are two boundaries to reason about:
+
+1. The feature passes a closure to the store.
+2. The store passes work to a task, which invokes that closure.
+
+Preserving isolation at one boundary doesn't automatically establish safety at the other.
 
 See [Isolated, nonisolated, and nonisolated(nonsending)](../concurrency/isolated-vs-nonisolated.md).
+
+## Immediate execution solves a scheduling problem
+
+An ordinary `Task { ... }` doesn't promise that its body starts before the next statement in the caller.
+
+`Task.immediate` can start the operation synchronously in the current context, running its synchronous prefix before control returns. Consider:
+
+```swift
+store.state.count += 1
+store.addTask {
+    store.state.count -= 1
+}
+```
+
+If the helper uses immediate execution and the decrement runs before any suspension, both mutations can finish before the helper returns.
+
+Now introduce a possible suspension:
+
+```swift
+store.state.count += 1
+store.addTask {
+    await Task.yield()
+    store.state.count -= 1
+}
+```
+
+The synchronous-start guarantee doesn't extend across suspension. The caller cannot assume the decrement has completed when the helper returns. `Task.yield()` also isn't a deterministic test barrier.
+
+**Starting in the current context isn't the same as guaranteeing safe isolation after resumption.** Immediate execution alone doesn't establish that the store remains protected throughout the operation.
+
+## Why an unsafe annotation isn't the solution
+
+One tempting experiment suppresses checking around the captured operation:
+
+```swift
+func addTask(
+    operation: nonisolated(nonsending) @escaping () async throws -> Void
+) {
+    nonisolated(unsafe) let operation = operation
+
+    Task.immediate {
+        try await operation()
+    }
+}
+```
+
+This is an intentionally incomplete, unsafe sketch—not a recommended helper.
+
+The local `nonisolated(unsafe)` annotation doesn't add synchronization or preserve an executor. It opts out of checking that would otherwise help expose the missing safety argument.
+
+The design would need to guarantee that **every access to the captured store, including after suspension, remains in the same protected isolation domain**. The sketch doesn't establish that invariant.
+
+Use the diagnostic as design feedback rather than silencing it. The next step is to establish the isolation relationship, not ship this helper as written. Ideally that relationship is statically enforced; any remaining unsafe opt-out needs a documented invariant and a narrow boundary.
+
+## Split a nonisolated core from an isolated shell
+
+Instead of making every layer main-actor-isolated, separate two responsibilities:
+
+| Layer | Responsibility |
+|---|---|
+| Nonisolated, non-`Sendable` core | Hold state, run synchronous feature logic, and coordinate operations |
+| Isolated shell | Own the core and constrain access to the actor protecting it |
+
+For a UI-facing store, the shell can be `@MainActor` while the core remains an ordinary class. Feature logic talks to the core without requiring `@MainActor` annotations throughout its implementation.
+
+This isn't permission to use the core anywhere. **The core must remain confined to the shell's actor.** Nonisolated describes the type's declarations; it doesn't mean concurrent access is safe.
+
+The pattern resembles a functional core surrounded by an imperative shell, but the core here is mutable. The split concerns isolation, not purity.
+
+## Record which actor protects the core
+
+An initializer can require actor isolation and retain the actor:
+
+```swift
+init(
+    initialState: State,
+    feature: some Feature<State, Action>,
+    isolation: isolated any Actor
+) {
+    self.state = initialState
+    self.feature = feature
+    self.isolation = isolation
+}
+```
+
+The corresponding stored property is `let isolation: any Actor`. The `isolated` parameter requires the initializer to execute in that actor's isolation. A main-actor shell can supply `MainActor.shared`.
+
+But storing an actor reference doesn't automatically isolate the core's other methods to that actor. The shell must still prevent the core from escaping and ensure every entry point respects the same confinement.
+
+## Running on an actor isn't the same as inheriting it lexically
+
+A `nonisolated(nonsending)` async function can execute on its caller's actor. That doesn't mean a `Task { ... }` created inside it automatically inherits that actor.
+
+Task isolation inheritance depends on the statically expressed isolation of the context where its closure is formed—not merely the executor currently running the code.
+
+For the distinction between `@_inheritActorContext` and `@_inheritActorContext(always)`, see [Task Actor Inheritance and Immediate Execution](../concurrency/task-actor-inheritance.md).
+
+That distinction explains why checking the current actor before task creation isn't sufficient to establish the task's isolation after suspension.
+
+## Establish an isolated context before creating the task
+
+The core can use its recorded actor to form an explicitly isolated context:
+
+```swift
+func addTask(
+    operation: nonisolated(nonsending) @escaping () async throws -> Void
+) {
+    nonisolated(unsafe) let operation = operation
+
+    isolation.assumeIsolated { _ in
+        Task.immediate {
+            try await operation()
+        }
+    }
+}
+```
+
+This replaces the earlier unsafe helper in the evolving toy design. It is still not a complete production implementation.
+
+- `assumeIsolated` checks that execution is already on the recorded actor and provides an actor-isolated closure context.
+- It **doesn't hop** to that actor. Calling it from the wrong isolation fails a runtime check.
+- The task is now formed inside that isolated context, so it can inherit the actor.
+- The `nonisolated(nonsending)` operation runs in that task's isolation, including when it resumes after suspension.
+- `Task.immediate` separately provides synchronous startup; actor inheritance provides the isolation relationship.
+
+The remaining `nonisolated(unsafe)` binding bypasses a static check on moving the operation into the task. It is justified only if the shell confines the core and its captured state to the recorded actor, all calls enter on that actor, and the operation stays in the inherited isolation.
+
+The runtime check establishes the actor at task creation; it doesn't prove the entire ownership design. In particular, exposing the core to unrelated callers would break the safety argument. A later refinement should aim to express more of that invariant statically and remove the opt-out where possible.
+
+## Verify both sides of a suspension
+
+Checking only the synchronous prefix misses the key failure mode. An isolation-focused experiment should assert the intended actor:
+
+1. Before task creation.
+2. At task entry.
+3. After an actual suspension.
+
+Use `MainActor.assertIsolated()` or the owning actor's `assertIsolated()` rather than inspecting thread identity. Await a retained task handle to know that the experiment completed; a fixed sleep isn't a completion signal.
+
+Actor isolation prevents concurrent execution of protected code, but it doesn't make an entire async operation atomic. Other actor work can run while it is suspended; see [Actor Reentrancy](../concurrency/actor-reentrancy.md).
 
 ## Separate the questions
 
@@ -105,13 +271,25 @@ Fewer unnecessary suspension points can make ordering easier to reason about. Th
 
 A production task helper also needs a deliberate error policy and cancellation ownership. Dropping a throwing task's handle makes its failures and lifetime harder to manage.
 
-## Exercise: draw the boundary before adding annotations
+## Exercise: separate ownership, scheduling, and isolation
 
 1. Create `CounterStore`, send `.increment`, and read `count` on the next line. Why is no `await` needed?
 2. Keep a store inside a `@MainActor` function. Does that make the store's class globally main-actor-isolated, or only constrain how that instance is currently used?
-3. Sketch an action that increments synchronously and schedules a decrement in a task. Can the caller assume the count has returned to its original value immediately after `send`?
-4. Sketch a task capturing the store while the caller continues using it. Identify the aliases and explain what would have to be proved for that access to be safe.
-5. List what would be lost by silencing the problem with `@unchecked Sendable` instead of defining an isolation policy.
+3. Sketch a task capturing the store while the caller continues using it. Identify the aliases and explain what would have to be proved for that access to be safe.
+4. For each variation below, ask: can it start before the helper returns, has its final mutation completed by then, and what protects the store after suspension?
+5. Explain why an expected printed count is weaker evidence than proving isolation. What would be lost by silencing a diagnostic with `nonisolated(unsafe)` or `@unchecked Sendable`?
+6. Draw the core/shell ownership boundary. Which APIs would let the core escape, and why would that invalidate the safety argument?
+7. Explain the difference between hopping to an actor and using `assumeIsolated`. Where should a call from another actor enter this design?
+8. Compare a task created directly inside a `nonisolated(nonsending)` function with one formed inside the recorded actor's `assumeIsolated` closure. Check isolation again after suspension, not just at entry.
+
+| Variation | Reasoning |
+|---|---|
+| Main-actor store with a task explicitly isolated to `MainActor` | Actor isolation protects access; ordinary task scheduling still doesn't guarantee immediate completion |
+| Non-`Sendable` store captured by an ordinary task | Captures and continued caller access need a confinement or transfer proof |
+| Immediate task with no suspension before mutation | Synchronous start can provide immediate mutation, but isn't a general isolation proof |
+| Immediate task that suspends before mutation | Completion isn't guaranteed before return; safe resumption still needs a defined isolation boundary |
+| Unsafe annotation suppressing a capture diagnostic | Compiler silence adds no runtime protection |
+| Confined core with task creation inside its recorded actor's isolated closure | Actor inheritance supplies the missing relationship, provided the shell maintains confinement |
 
 **Expected reasoning:** Synchronous calls finish their mutations before returning. An instance can be confined to an actor without its type being globally actor-isolated. Unstructured tasks introduce scheduling and lifetime questions, and non-`Sendable` captures require confinement or a safe transfer—not an unchecked promise.
 
@@ -119,8 +297,10 @@ A production task helper also needs a deliberate error policy and cancellation o
 
 Use Swift 6 language mode with complete concurrency checking and nonisolated default isolation when exploring the plain-class example. A target defaulting to `MainActor` changes what an unannotated class means.
 
-The async discussion includes `nonisolated(nonsending)`, available in Swift 6.2 and later. Check the target's default isolation and upcoming-feature settings before comparing diagnostics. The snippets haven't been compiled or run as part of these notes; the task sketches intentionally leave the isolation problem unresolved.
+The async discussion uses Swift 6.2-era features, including `nonisolated(nonsending)` and `Task.immediate`. Check the target's default isolation and upcoming-feature settings before comparing diagnostics.
 
-**What I want to remember:** Start with synchronous access inside one ownership boundary. When async work appears, design its isolation explicitly instead of making the store universally shareable.
+The async and core fragments assume generic `State` and `Action` types, a `Feature` protocol, and a core with `state`, `feature`, `isolation`, and `addTask`. They aren't additions to the minimal `CounterStore` as written or a standalone program. The design still needs a complete shell API, cancellation ownership, and error handling. The snippets haven't been compiled or run as part of these notes.
+
+**What I want to remember:** Keep synchronous logic in a confined non-`Sendable` core and establish isolation at the shell. Sendability, synchronous startup, and isolation after suspension are different guarantees.
 
 [Back to TCA](index.md)

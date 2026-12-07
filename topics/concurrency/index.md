@@ -16,6 +16,7 @@ title: Swift Concurrency
 12. [Sending Values: Making a Handoff Explicit](sending-values.md) — disconnected parameters and results, without making the type `Sendable`.
 13. [Sending Closures: The Captures Go Too](sending-closures.md) — closure transfers, nested captures, and the handoffs in `Mutex.withLock`.
 14. [MainActor by Default: A Default, Not a Guarantee](mainactor-default.md) — target settings, opt-outs, and protocol-driven inference.
-15. [Designing a Store for Isolation](../tca/store-isolation.md) — apply isolation concepts to an experimental store design.
+15. [Task Actor Inheritance and Immediate Execution](task-actor-inheritance.md) — `@_inheritActorContext`, its `always` variant, and why isolation differs from startup ordering.
+16. [Designing a Store for Isolation](../tca/store-isolation.md) — apply isolation concepts to an experimental store design.
 
 [Back to the home page](../../index.md)

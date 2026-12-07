@@ -22,7 +22,7 @@ TCA uses **unidirectional data flow**: view → action → reducer → updated s
 
 ## Experimental design
 
-- [Designing a Store for Isolation](store-isolation.md) — explore non-`Sendable` ownership, task isolation, and a nonisolated core protected by an isolated shell, separate from released TCA APIs.
+- [Designing a Store for Isolation](store-isolation.md) — explore a nonisolated core, main-actor and actor-backed shells, queued operations, and completion handles, separate from released TCA APIs.
 
 ## Version context
 

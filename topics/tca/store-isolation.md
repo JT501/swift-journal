@@ -257,6 +257,111 @@ Use `MainActor.assertIsolated()` or the owning actor's `assertIsolated()` rather
 
 Actor isolation prevents concurrent execution of protected code, but it doesn't make an entire async operation atomic. Other actor work can run while it is suspended; see [Actor Reentrancy](../concurrency/actor-reentrancy.md).
 
+## Give each store its own isolated shell
+
+The same core design can sit behind different shells:
+
+| Shell | Isolation | Typical use |
+|---|---|---|
+| `@MainActor` store class | Shared main actor | SwiftUI-facing state |
+| `StoreActor` actor | Its own actor instance | Independent tests or non-UI features |
+
+Each shell owns its own core. This doesn't mean exposing one mutable core through two unrelated actors.
+
+Independent actor-backed stores don't all compete for `MainActor` to run their synchronous work. That allows tests with separate stores to use independent isolation domains. It doesn't guarantee a particular speedup: shared dependencies and executor capacity still matter.
+
+An actor isn't a dedicated thread. Its default executor uses Swift's cooperative pool, while serializing access to that actor's isolated state.
+
+### Bind the core after the shell exists
+
+A core confined to `MainActor` can record `MainActor.shared` during creation. An instance-actor shell instead needs to bind the core to `self`.
+
+One approach is an asynchronous actor initializer that creates the core, then calls a one-time binding method from the actor's isolation:
+
+```swift
+func setIsolation(_ isolation: isolated any Actor) {
+    precondition(self.isolation == nil)
+    self.isolation = isolation
+}
+```
+
+This is an alternative to the earlier initializer taking `isolation`. The core's actor storage must now represent an initially unbound state.
+
+The invariant becomes: **bind exactly once, before sending actions or starting operations, and never expose the unbound core.** An implicitly unwrapped actor property doesn't enforce that invariant; it can merely turn a missing binding into a crash.
+
+The actor shell keeps the core private and forwards isolated methods to it. Values returned across the shell's boundary also need to satisfy Swift's transfer rules; don't leak arbitrary non-`Sendable` state references.
+
+## Immediate operations can run too early
+
+Starting work immediately inside `addTask` introduces another problem: the feature's current action handler hasn't finished yet.
+
+For example, consider a handler that clears the previous result at the end:
+
+```swift
+defer { core.state.fact = nil }
+
+core.addTask {
+    let fact = try await loadFact()
+    core.send(.factResponse(fact))
+}
+```
+
+This fragment assumes the feature's fact-loading API and response action.
+
+If the loader completes without actually suspending, an eagerly started immediate task can send the response before the original handler returns. The response sets the new fact, then the original handler's `defer` clears it.
+
+A genuinely suspending loader can hide this bug by letting the original handler finish first. A fast test dependency or cache hit exposes it.
+
+This is synchronous nested action handling, not a data race. Actor isolation serializes execution but doesn't prevent this ordering problem.
+
+## Queue operations, then start them after the update
+
+Change `addTask` from “start a task now” to “record work for this action”:
+
+```swift
+var operations: [nonisolated(nonsending) () async throws -> Void] = []
+
+func addTask(
+    operation: nonisolated(nonsending) @escaping () async throws -> Void
+) {
+    operations.append(operation)
+}
+```
+
+The send pipeline becomes:
+
+1. Run the feature's synchronous update to completion, including its `defer` blocks.
+2. Snapshot the queued operations and clear the core's queue.
+3. Form immediate tasks inside the recorded actor's isolated context.
+4. Return a handle that waits for the launched operations.
+
+Clearing the queue before launching matters because an operation can synchronously send another action. Nested actions need their own queue, not the outer action's batch.
+
+“Lazy” here describes delayed task creation until the update finishes. These aren't tasks that wait for someone to await their handles: sending the action starts the queued work.
+
+The immediate operations can still finish before `send` returns if they don't suspend. The important ordering is **finish the update first, then start its operations**.
+
+## Await action handling and operation completion separately
+
+An actor-backed shell can expose `send` returning `Task<Void, Never>`. A caller outside the actor has two distinct waits:
+
+```swift
+let completion = await store.send(action)
+await completion.value
+```
+
+The first `await` enters the actor and runs `send`; it doesn't automatically await the returned task. The second waits for the operations represented by that handle.
+
+When launching several operations, start them all before awaiting their handles if they are intended to overlap. Awaiting each operation before launching the next would serialize their entire async lifetimes.
+
+The handle isn't automatically a complete effect-management system:
+
+- Unstructured child tasks don't gain structured cancellation merely because another task awaits them.
+- A `Task<Void, Never>` that uses `try?` to await throwing operations hides failures unless they're handled elsewhere.
+- Awaiting one action's handle doesn't automatically include tasks launched by nested actions if their handles are discarded.
+
+Define cancellation, error propagation, and nested-effect completion explicitly. Tests should await the relevant handles instead of sleeping for a guessed duration.
+
 ## Separate the questions
 
 | Question | What it controls |
@@ -281,6 +386,8 @@ A production task helper also needs a deliberate error policy and cancellation o
 6. Draw the core/shell ownership boundary. Which APIs would let the core escape, and why would that invalidate the safety argument?
 7. Explain the difference between hopping to an actor and using `assumeIsolated`. Where should a call from another actor enter this design?
 8. Compare a task created directly inside a `nonisolated(nonsending)` function with one formed inside the recorded actor's `assumeIsolated` closure. Check isolation again after suspension, not just at entry.
+9. Trace the fact handler with a loader that returns immediately and one that suspends. Why does queueing operations until after the update fix the `defer` ordering?
+10. Explain the two waits in `let completion = await store.send(action)` followed by `await completion.value`. Which one establishes operation completion?
 
 | Variation | Reasoning |
 |---|---|
@@ -299,8 +406,8 @@ Use Swift 6 language mode with complete concurrency checking and nonisolated def
 
 The async discussion uses Swift 6.2-era features, including `nonisolated(nonsending)` and `Task.immediate`. Check the target's default isolation and upcoming-feature settings before comparing diagnostics.
 
-The async and core fragments assume generic `State` and `Action` types, a `Feature` protocol, and a core with `state`, `feature`, `isolation`, and `addTask`. They aren't additions to the minimal `CounterStore` as written or a standalone program. The design still needs a complete shell API, cancellation ownership, and error handling. The snippets haven't been compiled or run as part of these notes.
+The async and core fragments assume generic `State` and `Action` types, a `Feature` protocol, and a core with `state`, `feature`, `isolation`, and `addTask`. They aren't additions to the minimal `CounterStore` as written or a standalone program. Later sections refine earlier sketches: one-time actor binding replaces constructor binding, and queued operations replace eager task creation. The design still needs a complete shell API, cancellation ownership, and error handling. The snippets haven't been compiled or run as part of these notes.
 
-**What I want to remember:** Keep synchronous logic in a confined non-`Sendable` core and establish isolation at the shell. Sendability, synchronous startup, and isolation after suspension are different guarantees.
+**What I want to remember:** Keep synchronous logic in a confined non-`Sendable` core and establish isolation at the shell. Finish each update before starting its operations, and distinguish sending an action from awaiting its asynchronous completion.
 
 [Back to TCA](index.md)

@@ -69,6 +69,42 @@ func cleanupAndSnapshot(on cache: Cache) async -> [String: Int] {
 
 `run` is a helper we define, not a built-in actor method. Its `isolated Cache` parameter lets the closure call the cache's methods synchronously. Here the cleanup **and** snapshot happen during one actor access, so another job on the cache can't change the values between them. Only the outer call needs `await`; the returned dictionary is a value snapshot.
 
+## Independent actors provide independent isolation domains
+
+Two instances of a `@MainActor` class share the same actor. Their synchronous main-actor work can't run simultaneously, even though the objects are different.
+
+Two ordinary actor instances instead have separate isolation domains. Their synchronous work can execute in parallel when executor capacity permits.
+
+### CalculationWorker.swift
+
+```swift
+actor CalculationWorker {
+    func sum(_ values: [Int]) -> Int {
+        values.reduce(0, +)
+    }
+}
+```
+
+A caller can request independent work concurrently:
+
+```swift
+let first = CalculationWorker()
+let second = CalculationWorker()
+
+async let firstSum = first.sum([1, 2, 3])
+async let secondSum = second.sum([4, 5, 6])
+
+let results = await (firstSum, secondSum)
+```
+
+This demonstrates independent isolation, not a performance benchmark. For such tiny inputs, coordination can cost more than the calculation. Calls to the same actor still serialize its synchronous work.
+
+Default actors share Swift's cooperative executor resources; each actor doesn't reserve a dedicated thread. Independent actors permit parallelism, but don't guarantee simultaneous execution or a speedup.
+
+For tests, putting every independent fixture on `MainActor` creates a shared execution lane for its synchronous work. A separate actor per fixture removes that particular bottleneck, provided the fixtures don't still depend on shared main-actor services or other serialized resources.
+
+Long CPU-heavy operations still consume executor capacity. Keep work bounded and measure the effect on other tasks rather than assuming that moving it to an actor makes it free.
+
 ## What makes a useful comparison?
 
 A mutex can also batch cleanup inside one critical section if its API supports it. Comparing a batched actor against thousands of separately locked calls measures an API-design difference, not a universal advantage of actors.
@@ -76,5 +112,7 @@ A mutex can also batch cleanup inside one critical section if its API supports i
 Compare equivalent work and correctness guarantees in an optimized build. Include realistic contention, wall-clock time, CPU time, and the effect on other work in the app. Keep batches bounded: a long synchronous actor operation delays other jobs on that actor, just as a long critical section delays other lock users.
 
 **What I want to remember:** Choose a correct isolation boundary first, then measure realistic workloads. Fewer synchronization boundaries can help, but neither actors nor locks are always faster.
+
+The independent-worker snippets assume Swift 6 language mode and nonisolated default isolation. They haven't been compiled, run, or benchmarked as part of these notes.
 
 [Back to Swift Concurrency](index.md)

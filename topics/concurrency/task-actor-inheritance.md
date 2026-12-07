@@ -122,6 +122,45 @@ On the first call, this prints `0 1`: both operations inherit `MainActor`, but t
 
 This isn't a general claim that ordinary tasks can never start before their creator's next statement. A task running on a different executor may execute concurrently. The example's ordering relies on both operations being isolated to the same actor as the synchronous caller.
 
+## Actor isolation doesn't prevent synchronous ordering bugs
+
+An immediate task can finish its work before the function creating it has returned—even before that function's `defer` blocks run.
+
+### ResultExample.swift
+
+```swift
+@MainActor
+final class ResultExample {
+    private(set) var result: String?
+
+    func load() {
+        defer {
+            result = nil
+        }
+
+        Task.immediate {
+            result = "New result"
+        }
+    }
+}
+```
+
+The task inherits `MainActor` and doesn't suspend. The order is:
+
+1. `load()` starts.
+2. The task sets `result` to `"New result"` and finishes.
+3. `load()` exits and its `defer` clears the result.
+
+The final value is `nil`. Nothing accessed state simultaneously; the ordering is simply wrong.
+
+If the task instead awaits a loader, a genuine suspension can let `load()` finish before the new result arrives. A cache hit or test stub that returns without suspending can expose the original bug. **Correctness shouldn't depend on whether an awaited operation actually suspends.**
+
+This differs from actor reentrancy: reentrancy allows other actor work during suspension, while this example needs no suspension at all. Work runs synchronously inside an unfinished function.
+
+For this example, clear the previous result before starting the task, rather than in `defer`. For a general action-processing system, collect requested operations and launch them only after the current handler has finished, including its cleanup.
+
+**Serialized access doesn't automatically mean correct ordering.**
+
 ## What happens after suspension?
 
 After an immediate task suspends, the creator can continue. When the task resumes, its **operation's isolation** determines where it runs.
@@ -132,7 +171,7 @@ After an immediate task suspends, the creator can continue. When the task resume
 
 For example, an immediate task that awaits `Task.yield()` before decrementing a count doesn't guarantee the decrement has finished when task creation returns. `Task.yield()` isn't a reliable completion signal.
 
-Retain the task handle and await its value when completion matters. Actor isolation also doesn't make an entire async operation atomic; see [Actor Reentrancy](actor-reentrancy.md).
+Retain the task handle and await its value when completion matters; see [Task Handles, Completion, and Cancellation](task-lifecycle.md). Actor isolation also doesn't make an entire async operation atomic; see [Actor Reentrancy](actor-reentrancy.md).
 
 ## Explicit isolation can require scheduling instead
 

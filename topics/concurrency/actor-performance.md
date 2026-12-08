@@ -73,7 +73,7 @@ func cleanupAndSnapshot(on cache: Cache) async -> [String: Int] {
 
 Two instances of a `@MainActor` class share the same actor. Their synchronous main-actor work can't run simultaneously, even though the objects are different.
 
-Two ordinary actor instances instead have separate isolation domains. Their synchronous work can execute in parallel when executor capacity permits.
+Two actor instances using their own default executors instead have separate isolation domains and execution lanes. Their synchronous work can execute in parallel when executor capacity permits. Actors configured to share a serial executor are an exception: their jobs serialize even though they remain different actor instances. See [Different Actors, Shared Serial Executor](shared-executors.md).
 
 ### CalculationWorker.swift
 

@@ -20,5 +20,6 @@ title: Swift Concurrency
 16. [Task Handles, Completion, and Cancellation](task-lifecycle.md) — distinguish returning a handle, finishing its work, and requesting cancellation.
 17. [Different Actors, Shared Serial Executor](shared-executors.md) — distinguish actor identity from executor protection, preserve executor lifetime, and understand shared serialization.
 18. [Designing a Store for Isolation](../tca/store-isolation.md) — apply isolation concepts to an experimental store design.
+19. [Notifications: Delivery, Isolation, and Lifetime](notifications.md) — compare Foundation APIs with isolation-aware acknowledgement, its ordering guarantees, and its buffering and lifecycle limits.
 
 [Back to the home page](../../index.md)
